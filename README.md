@@ -16,6 +16,11 @@ server → client   05 ...  →  16 ...   method reply and reply
 Length-preserving, first two control messages per direction only, so TCP
 sequence numbers never move.
 
+A payload is only rewritten when it parses as a complete SOCKS5 control
+message. A bare "first byte is 0x16" check is not enough: TLS handshake
+records start with that same byte, and rewriting them breaks every HTTPS
+connection.
+
 ```
 client → router (tc/eBPF) → server
 ```
@@ -82,8 +87,9 @@ On the server, `tcpdump -nn -X 'tcp port 1080'` should show `16 ...`, not
 
 - Simple counterfeit: no encryption, no auth, still fingerprintable.
 - `CONNECT` only.
-- The first two payload bytes of each control message must arrive in one
-  segment.
+- A control message must arrive in one TCP segment: the rewrite works on a
+  single packet, so a greeting or request split by the stack is left alone.
+  Pipelining two messages into one segment is fine.
 - No allowlist means an open proxy; firewall it.
 
 ## License

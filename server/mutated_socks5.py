@@ -410,10 +410,16 @@ def handle_client(
             family, addr, bport = bound_address(upstream)
             send_reply(client, expected_ver, REP_SUCCESS, family, addr, bport)
             relay(client, upstream)
-    except (ShortRead, ProbeError, TimeoutError, socket.timeout) as exc:
+    except ShortRead:
+        # Peer closed before finishing the handshake.  Browsers do this all
+        # the time (preconnect, cancelled requests), so it is not a probe and
+        # must not count toward a ban - behind NAT one client would otherwise
+        # get the whole router's address banned.
+        pass
+    except (ProbeError, TimeoutError, socket.timeout) as exc:
         guard.fail(ip)
         if LOG.isEnabledFor(logging.DEBUG):
-            LOG.debug("probe from %s: %s", ip, exc or "short read")
+            LOG.debug("probe from %s: %s", ip, exc or "silent")
     except OSError as exc:
         if LOG.isEnabledFor(logging.DEBUG):
             LOG.debug("%s: %s", ip, exc)

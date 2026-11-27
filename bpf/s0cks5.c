@@ -3,18 +3,22 @@
  * s0cks5 - a deliberately "incorrect" SOCKS5 handshake on the wire.
  *
  * The tc program sits on the router's uplink.  For connections to the
- * configured SOCKS5 server it rewrites the two client control messages and
- * the two server control messages:
+ * configured SOCKS5 server it rewrites the version byte of the two client
+ * control messages and the two server control messages:
  *
  *   client -> server      05 NN ...      ->   16 NN ...
  *   client -> server      05 01 00 ...   ->   16 01 00 ...
  *   server -> client      16 00 ...      ->   05 00 ...
  *                         16 REP 00 ...  ->   05 REP 00 ...
  *
- * The server speaks the mutated format directly, so the return direction is
- * a restore, not a mutation.  Only the version byte of the first two control
- * messages in each direction is touched, and the rewrite is length
- * preserving, so TCP sequence/ack numbers never move.
+ * Matching is structural, not just "first byte looks right".  A TLS handshake
+ * record starts with the same 0x16, so a version-byte check alone corrupts
+ * TLS streams; every candidate must parse as a complete SOCKS5 control
+ * message (RSV byte, known ATYP, exact length).  Two messages coalesced into
+ * one segment are handled: they are parsed back to back.
+ *
+ * Only the version byte changes, so the rewrite is length preserving and TCP
+ * sequence/ack numbers never move.
  */
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -33,7 +37,8 @@
 #define SERVER_PORT 1080
 #endif
 
-#define MAX_FLOWS 65536
+#define MAX_METHODS 8
+#define CONTROL_MSGS 2
 
 struct flow_key {
 	__be32 saddr;
@@ -44,14 +49,14 @@ struct flow_key {
 };
 
 struct flow_state {
-	__u32 last_seq;
-	__u8 count; /* control messages already rewritten, max 2 */
-	__u8 pad[3];
+	__u8 c2s; /* client control messages already rewritten, max 2 */
+	__u8 s2c; /* server control messages already rewritten, max 2 */
+	__u8 pad[2];
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, MAX_FLOWS);
+	__uint(max_entries, 65536);
 	__type(key, struct flow_key);
 	__type(value, struct flow_state);
 } flows SEC(".maps");
@@ -59,6 +64,122 @@ struct {
 static __always_inline int matches_server(__be32 addr, __be16 port)
 {
 	return addr == bpf_htonl(SERVER_IP) && port == bpf_htons(SERVER_PORT);
+}
+
+/* Address field length for a fixed-size ATYP; 0 when it is the domain form. */
+static __always_inline int addr_len(__u8 atyp, __u32 *alen)
+{
+	switch (atyp) {
+	case 0x01: /* IPv4 */
+		*alen = 4;
+		return 1;
+	case 0x04: /* IPv6 */
+		*alen = 16;
+		return 1;
+	}
+	return 0;
+}
+
+/* Load one payload byte; false when the byte is outside this segment. */
+static __always_inline int load_byte(struct __sk_buff *skb, __u32 base,
+				     __u32 avail, __u32 idx, __u8 *out)
+{
+	if (idx >= avail)
+		return 0;
+	return bpf_skb_load_bytes(skb, base + idx, out, 1) >= 0;
+}
+
+/*
+ * Rewrite the version byte of one control message at poff+off.
+ * Returns the message length, or 0 when the payload at that offset is not a
+ * control message.
+ */
+static __always_inline __u32 rewrite_one(struct __sk_buff *skb, __u32 poff,
+					 __u32 avail, __u32 off, __u32 l4off,
+					 int c2s, int second)
+{
+	__u32 base = poff + off;
+	__u8 b0, b1, b2, b3, b4, from, to;
+	__u32 need, alen;
+	__u16 old, new;
+
+	if (avail < 2)
+		return 0;
+	if (!load_byte(skb, base, avail, 0, &b0) ||
+	    !load_byte(skb, base, avail, 1, &b1))
+		return 0;
+	if (!load_byte(skb, base, avail, 2, &b2))
+		b2 = 0;
+	if (!load_byte(skb, base, avail, 3, &b3))
+		b3 = 0;
+	if (!load_byte(skb, base, avail, 4, &b4))
+		b4 = 0;
+
+	if (c2s) {
+		if (b0 != 0x05)
+			return 0;
+		if (!second) {
+			/* greeting: 05 NMETHODS methods[] */
+			if (b1 == 0 || b1 > MAX_METHODS)
+				return 0;
+			need = 2 + (__u32)b1;
+		} else {
+			/* request: 05 CMD RSV ATYP addr port */
+			if (avail < 4 || b1 != 0x01 || b2 != 0x00)
+				return 0;
+			if (b3 == 0x03) {
+				if (avail < 5 || b4 == 0)
+					return 0;
+				alen = 1 + (__u32)b4;
+			} else if (!addr_len(b3, &alen)) {
+				return 0;
+			}
+			need = 4 + alen + 2;
+		}
+		from = 0x05;
+		to = 0x16;
+	} else {
+		if (b0 != 0x16)
+			return 0;
+		if (!second) {
+			/* method selection: 16 00 */
+			if (b1 != 0x00)
+				return 0;
+			need = 2;
+		} else {
+			/* reply: 16 REP RSV ATYP addr port */
+			if (avail < 4 || b1 > 0x08 || b2 != 0x00)
+				return 0;
+			if (b3 == 0x03) {
+				if (avail < 5 || b4 == 0)
+					return 0;
+				alen = 1 + (__u32)b4;
+			} else if (!addr_len(b3, &alen)) {
+				return 0;
+			}
+			need = 4 + alen + 2;
+		}
+		from = 0x16;
+		to = 0x05;
+	}
+
+	/*
+	 * Trailing bytes are allowed (a client may pipeline application data
+	 * right behind CONNECT), but the control message itself must be whole.
+	 */
+	if (avail < need)
+		return 0;
+
+	/* bpf_l4_csum_replace() wants the word as the CPU reads it. */
+	old = bpf_ntohs((__u16)((__u16)(from << 8) | b1));
+	new = bpf_ntohs((__u16)((__u16)(to << 8) | b1));
+
+	if (bpf_skb_store_bytes(skb, base, &to, 1, 0) < 0)
+		return 0;
+	bpf_l4_csum_replace(skb, l4off + __builtin_offsetof(struct tcphdr, check),
+			    old, new, 2);
+
+	return need;
 }
 
 SEC("tc")
@@ -105,7 +226,11 @@ int s0cks5_mutate(struct __sk_buff *skb)
 		return TC_ACT_OK;
 
 	__u32 poff = l4off + (__u32)tcp.doff * 4;
-	if (poff >= skb->len || skb->len - poff < 2)
+	if (poff >= skb->len)
+		return TC_ACT_OK;
+
+	__u32 plen = skb->len - poff;
+	if (plen < 2)
 		return TC_ACT_OK;
 
 	int c2s;
@@ -129,7 +254,7 @@ int s0cks5_mutate(struct __sk_buff *skb)
 		bpf_map_update_elem(&flows, &key, &zero, BPF_ANY);
 		return TC_ACT_OK;
 	}
-	if (tcp.rst) {
+	if (tcp.rst || tcp.fin) {
 		bpf_map_delete_elem(&flows, &key);
 		return TC_ACT_OK;
 	}
@@ -144,53 +269,38 @@ int s0cks5_mutate(struct __sk_buff *skb)
 			return TC_ACT_OK;
 	}
 
-	__u8 b[2];
-	if (bpf_skb_load_bytes(skb, poff, b, sizeof(b)) < 0)
-		return TC_ACT_OK;
+	__u8 done = c2s ? st->c2s : st->s2c;
+	__u32 off = 0, len;
 
-	if (c2s) {
-		/* Greeting (05 NMETHODS ...) and CONNECT request (05 01 00 ATYP). */
-		if (b[0] != 0x05)
-			return TC_ACT_OK;
-		/* A retransmission of the last control message is still rewritten. */
-		if (st->count >= 2 && tcp.seq != st->last_seq)
-			return TC_ACT_OK;
-
-		__u8 nb[2] = { 0x16, b[1] };
-		/* bpf_l4_csum_replace() wants the word as the CPU reads it. */
-		__u16 old = bpf_ntohs((__u16)((0x05 << 8) | b[1]));
-		__u16 new = bpf_ntohs((__u16)((0x16 << 8) | b[1]));
-
-		if (bpf_skb_store_bytes(skb, poff, nb, sizeof(nb), 0) < 0)
-			return TC_ACT_OK;
-		bpf_l4_csum_replace(skb, l4off + __builtin_offsetof(struct tcphdr, check),
-				    old, new, 2);
-		if (st->count < 2) {
-			st->count++;
-			st->last_seq = tcp.seq;
+	/*
+	 * At most two control messages per direction, in order: greeting then
+	 * request, method selection then reply.  "second" follows the running
+	 * count, so a message split into its own segment is still typed right.
+	 */
+	if (done < CONTROL_MSGS) {
+		len = rewrite_one(skb, poff, plen, off, l4off, c2s, done >= 1);
+		if (len) {
+			off += len;
+			done++;
+			if (c2s)
+				st->c2s = done;
+			else
+				st->s2c = done;
 		}
-		return TC_ACT_OK;
 	}
 
-	/* Server -> client: method selection (16 00) and reply (16 REP 00 ATYP). */
-	if (b[0] != 0x16)
-		return TC_ACT_OK;
-	if (st->count >= 2 && tcp.seq != st->last_seq)
+	if (done >= CONTROL_MSGS || off >= plen)
 		return TC_ACT_OK;
 
-	__u8 nb = 0x05;
-	if (bpf_skb_store_bytes(skb, poff, &nb, sizeof(nb), 0) < 0)
-		return TC_ACT_OK;
-
-	__u16 old = bpf_ntohs((__u16)((0x16 << 8) | b[1]));
-	__u16 new = bpf_ntohs((__u16)((0x05 << 8) | b[1]));
-
-	bpf_l4_csum_replace(skb, l4off + __builtin_offsetof(struct tcphdr, check),
-			    old, new, 2);
-	if (st->count < 2) {
-		st->count++;
-		st->last_seq = tcp.seq;
+	len = rewrite_one(skb, poff, plen - off, off, l4off, c2s, 1);
+	if (len) {
+		done++;
+		if (c2s)
+			st->c2s = done;
+		else
+			st->s2c = done;
 	}
+
 	return TC_ACT_OK;
 }
 
