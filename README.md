@@ -1,8 +1,10 @@
 # s0cks5
 
-SOCKS5 with the `05` version byte swapped for `16` on the wire. A tc/eBPF
-program on the router rewrites it in both directions; the server speaks the
-mutated form directly. Own or authorized networks only.
+Counterfeit `SOCKS5` for the convenience.
+
+Standard SOCKS5 with the `05` version byte swapped for `16` on the wire. A tc/eBPF
+program on the router/client rewrites it in both directions; the server speaks the
+mutated form directly.
 
 ## Wire
 
@@ -72,7 +74,7 @@ On the server, `tcpdump -nn -X 'tcp port 1080'` should show `16 ...`, not
 
 ## Caveats
 
-- Obfuscation only: no encryption, no auth, still fingerprintable.
+- Simple counterfeit: no encryption, no auth, still fingerprintable.
 - `CONNECT` only.
 - The first two payload bytes of each control message must arrive in one
   segment.
