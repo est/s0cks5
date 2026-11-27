@@ -1,0 +1,11 @@
+#!/bin/sh
+# Re-attach s0cks5 after a link flap.  The boot path is
+# /etc/init.d/s0cks5-bpf; an interface going down and up drops the filter.
+# start is idempotent, so a spurious event is harmless.
+[ "$ACTION" = "ifup" ] || exit 0
+[ -x /etc/init.d/s0cks5-bpf ] || exit 0
+
+. /etc/s0cks5-bpf.conf 2>/dev/null
+[ -e "/sys/class/net/${DEV:-wan}" ] || exit 0
+
+/etc/init.d/s0cks5-bpf start >/dev/null 2>&1

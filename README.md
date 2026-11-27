@@ -30,13 +30,18 @@ client → router (tc/eBPF) → server
 
 ```sh
 SERVER_IP=<server-ip> SERVER_PORT=1080 make
-scp build/s0cks5.o scripts/openwrt-attach.sh scripts/openwrt-detach.sh root@<router>:
-ssh root@<router> 'sh ./openwrt-attach.sh wan ./s0cks5.o'
+scp build/s0cks5.o scripts/openwrt-bpf* root@<router>:
+ssh root@<router> 'sh ./openwrt-bpf-install.sh'
 ```
 
-`wan` is whatever interface carries the client traffic; on a bridge that is
-the uplink port, not `br-lan`. Detach with `sh ./openwrt-detach.sh wan`.
-`BPF_TARGET=bpfeb` for big-endian targets.
+The installer puts the attach in a procd service (`s0cks5-bpf`, enabled at
+boot) plus an `ifup` hook, so a reboot or link flap re-attaches the filter. It
+owns one tc preference (`PREF`, default 49200) and never tears down `clsact`,
+so other `bpf` filters on the device survive. `DEV` (default `wan`) is the
+interface carrying the client traffic; on a bridge the uplink port, not
+`br-lan`. `BPF_TARGET=bpfeb` for big-endian targets.
+
+Detach with `/etc/init.d/s0cks5-bpf stop`, re-attach with `start`.
 
 The server IP and port are compiled in. Change them and rebuild:
 
@@ -44,7 +49,8 @@ The server IP and port are compiled in. Change them and rebuild:
 SERVER_IP=<server-ip> ROUTER=root@<router> ./scripts/redeploy-openwrt.sh wan
 ```
 
-`SKIP_BUILD=1` reuses the existing object.
+`SKIP_BUILD=1` reuses the existing object. `scripts/openwrt-attach.sh` is the
+one-shot variant without the boot service.
 
 ## Server
 

@@ -8,7 +8,8 @@
 #   SKIP_BUILD=1 ...   reuse an existing build/s0cks5.o
 #
 # Run this on the Linux build host (clang + libbpf headers).  It copies the
-# object and openwrt-attach.sh to the router's home directory, then attaches.
+# object and the bpf service scripts to the router, then (re)installs the
+# boot-time attach for DEV.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -33,8 +34,10 @@ else
 fi
 
 # shellcheck disable=SC2086
-scp $SCP_OPTS "$OBJ" "$ROOT/scripts/openwrt-attach.sh" "$ROUTER:"
-ssh "$ROUTER" "sh ./openwrt-attach.sh '$DEV' ./s0cks5.o"
+scp $SCP_OPTS "$OBJ" "$ROOT/scripts/openwrt-bpf-install.sh" \
+	"$ROOT/scripts/openwrt-bpf.init" "$ROOT/scripts/openwrt-bpf.hotplug" \
+	"$ROUTER:"
+ssh "$ROUTER" "DEV='$DEV' sh ./openwrt-bpf-install.sh"
 
 echo
 echo "eBPF redeployed for $SERVER_IP:$SERVER_PORT on $DEV"

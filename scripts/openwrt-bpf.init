@@ -1,0 +1,72 @@
+#!/bin/sh /etc/rc.common
+# Attach the s0cks5 tc/eBPF program to the uplink on boot.
+#
+# Only touches its own filters (pref 49200), so other bpf filters on the same
+# device survive.  Restarting or re-running start is idempotent.
+
+START=95
+STOP=10
+
+EXTRA_COMMANDS="status"
+EXTRA_HELP="	status	Show the attached filters"
+
+CONF=/etc/s0cks5-bpf.conf
+
+load() {
+	DEV=wan
+	OBJ=/root/s0cks5.o
+	PREF=49200
+	[ -r "$CONF" ] && . "$CONF"
+}
+
+have() {
+	tc filter show dev "$DEV" "$1" 2>/dev/null | grep -q 's0cks5'
+}
+
+attached() {
+	have egress && have ingress
+}
+
+start() {
+	load
+	[ -f "$OBJ" ] || {
+		echo "s0cks5-bpf: missing $OBJ" >&2
+		return 1
+	}
+	command -v tc >/dev/null 2>&1 || {
+		echo "s0cks5-bpf: tc is missing (opkg install tc-bpf)" >&2
+		return 1
+	}
+	attached && return 0
+
+	tc qdisc add dev "$DEV" clsact 2>/dev/null || true
+	for dir in egress ingress; do
+		have "$dir" && continue
+		tc filter del dev "$DEV" "$dir" pref "$PREF" 2>/dev/null || true
+		tc filter add dev "$DEV" "$dir" pref "$PREF" bpf da obj "$OBJ" sec tc
+	done
+}
+
+stop() {
+	load
+	tc filter del dev "$DEV" egress pref "$PREF" 2>/dev/null || true
+	tc filter del dev "$DEV" ingress pref "$PREF" 2>/dev/null || true
+}
+
+restart() {
+	stop
+	start
+}
+
+status() {
+	load
+	for dir in egress ingress; do
+		if have "$dir"; then
+			echo "$DEV $dir: attached"
+		else
+			echo "$DEV $dir: missing"
+			rc=1
+		fi
+	done
+	return ${rc:-0}
+}
