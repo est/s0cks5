@@ -21,8 +21,8 @@ command -v tc >/dev/null 2>&1 || {
 tc qdisc add dev "$DEV" clsact 2>/dev/null || true
 tc filter del dev "$DEV" egress pref "$PREF" 2>/dev/null || true
 tc filter del dev "$DEV" ingress pref "$PREF" 2>/dev/null || true
-tc filter add dev "$DEV" egress pref "$PREF" bpf da obj "$OBJ" sec tc
-tc filter add dev "$DEV" ingress pref "$PREF" bpf da obj "$OBJ" sec tc
+tc filter add dev "$DEV" egress pref "$PREF" bpf da obj "$OBJ" sec tc/egress
+tc filter add dev "$DEV" ingress pref "$PREF" bpf da obj "$OBJ" sec tc/ingress
 
 echo "attached $OBJ to $DEV (egress+ingress, pref $PREF)"
 tc filter show dev "$DEV" egress

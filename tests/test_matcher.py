@@ -67,6 +67,11 @@ TL_NEW_SESSION_TICKET = "16030300251000002120baab"
 HTTP_GET = "474554202f20485454502f312e310d0a"
 HTTP_RESPONSE = "485454502f312e3020323030204f4b0d0a"
 
+# A 255-byte domain is the longest legal SOCKS5 address, giving a 262-byte
+# message.  It does not fit in a byte, which is why the length fields are u16.
+LONG_DOMAIN = "05010003ff" + ("61" * 255) + "0050"
+LONG_DOMAIN_LEN = 4 + 1 + 255 + 2
+
 # (name, payload, avail, c2s, second, expected_kind, expected_len)
 CASES = [
     # --- client -> server ---
@@ -86,13 +91,18 @@ CASES = [
     ("request/bad-atyp", "05010005" + "00000000" + "0050", 10, 1, 1, "NONE", 0),
     ("request/zero-domain-len", "0501000300" + "0050", 7, 1, 1, "NONE", 0),
     ("request/short-by-one", C2S_REQUEST_DOMAIN, 17, 1, 1, "NONE", 0),
+    ("request/max-domain-255", LONG_DOMAIN, LONG_DOMAIN_LEN, 1, 1,
+     "REQUEST", LONG_DOMAIN_LEN),
+    ("request/max-domain-truncated", LONG_DOMAIN, LONG_DOMAIN_LEN - 1, 1, 1,
+     "NONE", 0),
     ("request/with-pipelined-data", C2S_REQUEST_DOMAIN + "GET / HTTP",
      len(C2S_REQUEST_DOMAIN + "GET / HTTP"), 1, 1, "REQUEST", 18),
     ("c2s/version-16-as-greeting", "160100", 3, 1, 0, "NONE", 0),
 
     # --- server -> client ---
     ("method/no-auth", S2C_METHOD, 2, 0, 0, "METHOD", 2),
-    ("method/rejected", "16ff", 2, 0, 0, "NONE", 0),
+    ("method/rejected-all", "16ff", 2, 0, 0, "METHOD", 2),
+    ("method/other-code", "1601", 2, 0, 0, "NONE", 0),
     ("method/truncated", S2C_METHOD, 1, 0, 0, "NONE", 0),
     ("reply/domain", S2C_REPLY_DOMAIN, 18, 0, 1, "REPLY", 18),
     ("reply/ipv6", S2C_REPLY_IPV6, 22, 0, 1, "REPLY", 22),

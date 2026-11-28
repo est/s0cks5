@@ -17,17 +17,16 @@ required for the current setup to work.
   detached", reset, but do not count it toward a ban. One bug then costs new
   connections instead of minutes of full outage.
 
-- **Retransmitted control messages are not rewritten.** The old code tracked
-  `last_seq` and re-rewrote a retransmit of the same message; the structural
-  matcher only matches per segment. Losing the handshake segment and
-  retransmitting would send a plain `05`. Low probability (a few bytes), but
-  weak links can hit it. Fix by keeping `last_seq` per direction and
-  re-applying the same rewrite when the seq repeats, without advancing the
-  count.
-
 - **`scripts/diagnose.sh`.** Fold the manual checks into one command: clsact
   present, filter attached, object md5, a local mutated handshake, and a hint
   to check the server log.
+
+- **Per-IP limits do not fit a NATed client population.** Its single source
+  address has to absorb every downstream host and every parallel request a
+  page makes, so `--max-per-ip`, `--rate` and `--ban-time` currently default to
+  values loose enough that they mostly stop nothing. A `--trust-cidr` option
+  that skips per-IP limiting and banning for the router's address would let the
+  strict defaults come back for everyone else.
 
 ## Less rebuild friction
 

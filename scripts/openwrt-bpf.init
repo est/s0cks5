@@ -43,7 +43,7 @@ start() {
 	for dir in egress ingress; do
 		have "$dir" && continue
 		tc filter del dev "$DEV" "$dir" pref "$PREF" 2>/dev/null || true
-		tc filter add dev "$DEV" "$dir" pref "$PREF" bpf da obj "$OBJ" sec tc
+		tc filter add dev "$DEV" "$dir" pref "$PREF" bpf da obj "$OBJ" sec "tc/$dir"
 	done
 }
 

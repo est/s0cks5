@@ -525,15 +525,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--bind", default="0.0.0.0", help="listen address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=1080, help="listen port (default: 1080)")
     parser.add_argument("--backlog", type=int, default=128)
-    parser.add_argument("--max-conns", type=int, default=256)
+    parser.add_argument(
+        "--max-conns",
+        type=int,
+        default=1024,
+        help="global concurrent connections (0 = unlimited); must stay above "
+        "--max-per-ip or the per-IP limit never binds",
+    )
     parser.add_argument(
         "--max-per-ip",
         type=int,
-        default=32,
+        default=256,
         help="concurrent connections per IP (0 = unlimited); a NATed network "
-        "shares one source address, so keep this generous",
+        "shares one source address, and a busy page can burst well past a "
+        "hundred connections through it",
     )
-    parser.add_argument("--rate", type=int, default=60, help="new connections per IP per window (0 = unlimited)")
+    parser.add_argument(
+        "--rate",
+        type=int,
+        default=0,
+        help="new connections per IP per window (0 = unlimited); a browser "
+        "page load can open a hundred connections through one NAT address",
+    )
     parser.add_argument("--rate-window", type=float, default=60.0, help="rate window in seconds")
     parser.add_argument("--ban-after", type=int, default=3, help="bad handshakes before a temporary ban (0 = disable)")
     parser.add_argument(

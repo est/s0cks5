@@ -66,11 +66,14 @@ python3 server/mutated_socks5.py --bind 0.0.0.0 --port 1080 -v
 `--allow` / `--allow-file` restricts source CIDRs (SIGHUP reloads). Without
 one it is an open proxy. Everything else is in `--help`.
 
-Defaults assume a NATed client population: 32 concurrent connections per
-source address and a 10 second ban after 3 bad handshakes. Behind the router
-every downstream host shares one source address, so a tight per-IP limit
-throttles the whole LAN, and a long ban turns one mistake into an outage.
-A peer that closes before finishing the handshake is not counted as a probe.
+Defaults assume a NATed client population: 256 concurrent connections per
+source address, no per-IP rate limit, and a 10 second ban after 3 bad
+handshakes. Behind the router every downstream host shares one source
+address, and a single busy page can open well over a hundred connections
+through it, so the per-IP limits have to be loose. Set them with
+`--max-per-ip`, `--rate` and `--ban-time` if this runs in front of a single
+client instead. A peer that closes before finishing the handshake is not
+counted as a probe.
 
 ## Tests
 

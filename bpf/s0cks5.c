@@ -16,6 +16,9 @@
  * start with the same 0x16, so only a payload that parses as a complete
  * SOCKS5 control message is rewritten.
  *
+ * Direction is a compile-time constant: s0_run() is instantiated once per
+ * section, so every "client side or server side" branch is folded away.
+ *
  * Only the version byte changes, so the rewrite is length preserving and TCP
  * sequence/ack numbers never move.
  */
@@ -40,23 +43,30 @@
 
 #define CONTROL_MSGS 2
 
+/*
+ * A connection needs a handful of control messages at most, so a few thousand
+ * entries are plenty.  65536 cost ~3.5MB of memlock per direction.
+ */
+#define MAX_FLOWS 8192
+
 struct flow_key {
 	__be32 saddr;
 	__be32 daddr;
 	__be16 sport;
 	__be16 dport;
-	__u16 pad;
 };
 
 struct flow_state {
-	__u8 c2s; /* client control messages already rewritten, max 2 */
-	__u8 s2c; /* server control messages already rewritten, max 2 */
-	__u8 pad[2];
+	__u32 last_seq;   /* segment seq of the last rewritten control message */
+	__u16 len0;       /* length of the first message in that segment, 0 = none */
+	__u16 len1;       /* length of the second, 0 = that segment held one */
+	__u8 count;       /* control messages rewritten so far, max 2 */
+	__u8 pad;
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 65536);
+	__uint(max_entries, MAX_FLOWS);
 	__type(key, struct flow_key);
 	__type(value, struct flow_state);
 } flows SEC(".maps");
@@ -69,17 +79,14 @@ static __always_inline int matches_server(__be32 addr, __be16 port)
 /*
  * Load up to S0_HDR_LEN payload bytes into b, which the caller has zeroed.
  * The verifier rejects a variable-size read, so this picks a constant size
- * from a short ladder instead.  Bytes past `avail` stay zero, and every
- * classifier rejects a message that does not fit in `avail` anyway.
+ * from a short ladder instead.  Bytes past `avail` stay zero, and the
+ * matcher rejects a message that does not fit in `avail` anyway.
  */
 static __always_inline int load_prefix(struct __sk_buff *skb, __u32 base,
 				       __u32 avail, __u8 *b)
 {
-	if (avail >= 8) {
-		if (bpf_skb_load_bytes(skb, base, b, 8) < 0)
-			return 0;
-	} else if (avail >= 6) {
-		if (bpf_skb_load_bytes(skb, base, b, 6) < 0)
+	if (avail >= S0_HDR_LEN) {
+		if (bpf_skb_load_bytes(skb, base, b, S0_HDR_LEN) < 0)
 			return 0;
 	} else if (avail >= 4) {
 		if (bpf_skb_load_bytes(skb, base, b, 4) < 0)
@@ -94,19 +101,44 @@ static __always_inline int load_prefix(struct __sk_buff *skb, __u32 base,
 }
 
 /*
+ * Flip the version byte at poff+off, without checking what is there.  Used
+ * for retransmissions, where the bytes are known to be the same as the
+ * segment already rewritten (same sequence number, so same payload).
+ */
+static __always_inline void flip_version(struct __sk_buff *skb, __u32 base,
+					 __u32 l4off, const int c2s)
+{
+	__u8 b1, from, to;
+	__u16 old, new;
+
+	if (bpf_skb_load_bytes(skb, base + 1, &b1, 1) < 0)
+		return;
+
+	from = c2s ? 0x05 : 0x16;
+	to = c2s ? 0x16 : 0x05;
+
+	/* bpf_l4_csum_replace() wants the word as the CPU reads it. */
+	old = bpf_ntohs((__u16)((__u16)(from << 8) | b1));
+	new = bpf_ntohs((__u16)((__u16)(to << 8) | b1));
+
+	if (bpf_skb_store_bytes(skb, base, &to, 1, 0) < 0)
+		return;
+	bpf_l4_csum_replace(skb, l4off + __builtin_offsetof(struct tcphdr, check),
+			    old, new, 2);
+}
+
+/*
  * Rewrite the version byte of one control message at poff+off.
  * Returns the message length, or 0 when the payload there is not a control
  * message.
  */
 static __always_inline __u32 rewrite_one(struct __sk_buff *skb, __u32 poff,
 					 __u32 avail, __u32 off, __u32 l4off,
-					 int c2s, int second)
+					 const int c2s, int second)
 {
 	__u32 base = poff + off;
 	__u8 b[S0_HDR_LEN] = {};
 	struct s0_match m;
-	__u8 from, to;
-	__u16 old, new;
 
 	if (!load_prefix(skb, base, avail, b))
 		return 0;
@@ -116,23 +148,16 @@ static __always_inline __u32 rewrite_one(struct __sk_buff *skb, __u32 poff,
 	if (m.kind == S0_KIND_NONE)
 		return 0;
 
-	from = c2s ? 0x05 : 0x16;
-	to = c2s ? 0x16 : 0x05;
-
-	/* bpf_l4_csum_replace() wants the word as the CPU reads it. */
-	old = bpf_ntohs((__u16)((__u16)(from << 8) | b[1]));
-	new = bpf_ntohs((__u16)((__u16)(to << 8) | b[1]));
-
-	if (bpf_skb_store_bytes(skb, base, &to, 1, 0) < 0)
-		return 0;
-	bpf_l4_csum_replace(skb, l4off + __builtin_offsetof(struct tcphdr, check),
-			    old, new, 2);
+	flip_version(skb, base, l4off, c2s);
 
 	return m.len;
 }
 
-SEC("tc")
-int s0cks5_mutate(struct __sk_buff *skb)
+/*
+ * c2s is a compile-time constant: 1 on egress (towards the server), 0 on
+ * ingress (back towards the client).
+ */
+static __always_inline int s0_run(struct __sk_buff *skb, const int c2s)
 {
 	struct ethhdr eth;
 	__be16 proto;
@@ -174,20 +199,9 @@ int s0cks5_mutate(struct __sk_buff *skb)
 	if (tcp.doff < 5)
 		return TC_ACT_OK;
 
-	__u32 poff = l4off + (__u32)tcp.doff * 4;
-	if (poff >= skb->len)
-		return TC_ACT_OK;
-
-	__u32 plen = skb->len - poff;
-	if (plen < 2)
-		return TC_ACT_OK;
-
-	int c2s;
-	if (matches_server(ip.daddr, tcp.dest))
-		c2s = 1;
-	else if (matches_server(ip.saddr, tcp.source))
-		c2s = 0;
-	else
+	/* One comparison: the direction already tells us which end to test. */
+	if (c2s ? !matches_server(ip.daddr, tcp.dest)
+		: !matches_server(ip.saddr, tcp.source))
 		return TC_ACT_OK;
 
 	struct flow_key key = {
@@ -197,6 +211,7 @@ int s0cks5_mutate(struct __sk_buff *skb)
 		.dport = tcp.dest,
 	};
 
+	/* Setup and teardown carry no payload, and a SYN clears stale state. */
 	if (tcp.syn) {
 		struct flow_state zero = {};
 
@@ -208,49 +223,99 @@ int s0cks5_mutate(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	}
 
-	struct flow_state *st = bpf_map_lookup_elem(&flows, &key);
-	if (!st) {
-		struct flow_state zero = {};
-
-		bpf_map_update_elem(&flows, &key, &zero, BPF_ANY);
-		st = bpf_map_lookup_elem(&flows, &key);
-		if (!st)
-			return TC_ACT_OK;
-	}
-
-	__u8 done = c2s ? st->c2s : st->s2c;
-	__u32 off = 0, len;
-
-	/*
-	 * At most two control messages per direction, in order: greeting then
-	 * request, method selection then reply.  "second" follows the running
-	 * count, so a message split into its own segment is still typed right.
-	 */
-	if (done < CONTROL_MSGS) {
-		len = rewrite_one(skb, poff, plen, off, l4off, c2s, done >= 1);
-		if (len) {
-			off += len;
-			done++;
-			if (c2s)
-				st->c2s = done;
-			else
-				st->s2c = done;
-		}
-	}
-
-	if (done >= CONTROL_MSGS || off >= plen)
+	__u32 poff = l4off + (__u32)tcp.doff * 4;
+	if (poff >= skb->len)
 		return TC_ACT_OK;
 
-	len = rewrite_one(skb, poff, plen - off, off, l4off, c2s, 1);
-	if (len) {
-		done++;
-		if (c2s)
-			st->c2s = done;
-		else
-			st->s2c = done;
+	__u32 plen = skb->len - poff;
+	if (plen < 2)
+		return TC_ACT_OK;
+
+	/*
+	 * Most packets on a proxied flow are TLS application data or bulk
+	 * payload.  One byte separates the candidates, so the map is only
+	 * consulted for something that could be a control message.
+	 */
+	__u8 b0;
+
+	if (bpf_skb_load_bytes(skb, poff, &b0, 1) < 0)
+		return TC_ACT_OK;
+	if (b0 != (c2s ? 0x05 : 0x16))
+		return TC_ACT_OK;
+
+	struct flow_state *st = bpf_map_lookup_elem(&flows, &key);
+	__u8 count = 0;
+	__u16 len0 = 0, len1 = 0;
+	__u32 len;
+
+	if (st) {
+		count = st->count;
+		len0 = st->len0;
+		len1 = st->len1;
 	}
 
+	/*
+	 * Retransmission: same sequence number, so the same bytes were already
+	 * rewritten.  Flip the same offsets again without matching anything,
+	 * which also keeps the counters untouched.
+	 *
+	 * Only the most recent segment is remembered, which is enough because
+	 * SOCKS5 serialises the handshake: the client waits for the method
+	 * selection before sending the request, so a retransmitted greeting is
+	 * always the direction's latest segment when it happens.
+	 */
+	if (st && count > 0 && tcp.seq == st->last_seq) {
+		if (len0 && len0 <= plen) {
+			flip_version(skb, poff, l4off, c2s);
+			if (len1 && (__u32)len0 + (__u32)len1 <= plen)
+				flip_version(skb, poff + len0, l4off, c2s);
+		}
+		return TC_ACT_OK;
+	}
+
+	if (count >= CONTROL_MSGS)
+		return TC_ACT_OK;
+
+	/* Greeting then request, method selection then reply. */
+	len = rewrite_one(skb, poff, plen, 0, l4off, c2s, count >= 1 ? 1 : 0);
+	if (!len)
+		return TC_ACT_OK;
+
+	__u8 n = 1;
+	__u16 second_len = 0;
+
+	if (count + 1 < CONTROL_MSGS && len < plen) {
+		second_len = (__u16)rewrite_one(skb, poff, plen - len, len,
+						l4off, c2s, 1);
+		if (second_len)
+			n = 2;
+	}
+
+	struct flow_state next = {
+		.last_seq = tcp.seq,
+		.len0 = (__u16)len,
+		.len1 = second_len,
+		.count = count + n > CONTROL_MSGS ? CONTROL_MSGS : count + n,
+	};
+
+	if (st)
+		*st = next;
+	else
+		bpf_map_update_elem(&flows, &key, &next, BPF_ANY);
+
 	return TC_ACT_OK;
+}
+
+SEC("tc/egress")
+int s0cks5_egress(struct __sk_buff *skb)
+{
+	return s0_run(skb, 1);
+}
+
+SEC("tc/ingress")
+int s0cks5_ingress(struct __sk_buff *skb)
+{
+	return s0_run(skb, 0);
 }
 
 char _license[] SEC("license") = "GPL";
