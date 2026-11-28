@@ -66,6 +66,23 @@ python3 server/mutated_socks5.py --bind 0.0.0.0 --port 1080 -v
 `--allow` / `--allow-file` restricts source CIDRs (SIGHUP reloads). Without
 one it is an open proxy. Everything else is in `--help`.
 
+Defaults assume a NATed client population: 32 concurrent connections per
+source address and a 10 second ban after 3 bad handshakes. Behind the router
+every downstream host shares one source address, so a tight per-IP limit
+throttles the whole LAN, and a long ban turns one mistake into an outage.
+A peer that closes before finishing the handshake is not counted as a probe.
+
+## Tests
+
+```sh
+make check
+```
+
+Compiles the server and runs the matcher unit tests in
+`tests/test_matcher.py`. The matcher (`bpf/s0cks5_match.h`) is shared by the
+eBPF program and the tests, so the boundary between SOCKS5 control messages
+and TLS/HTTP payloads is pinned on every change.
+
 ## Router as the endpoint
 
 `socat` (`scripts/openwrt-forward-*`) or kernel DNAT (`scripts/openwrt-nat-*`).

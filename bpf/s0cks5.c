@@ -11,11 +11,10 @@
  *   server -> client      16 00 ...      ->   05 00 ...
  *                         16 REP 00 ...  ->   05 REP 00 ...
  *
- * Matching is structural, not just "first byte looks right".  A TLS handshake
- * record starts with the same 0x16, so a version-byte check alone corrupts
- * TLS streams; every candidate must parse as a complete SOCKS5 control
- * message (RSV byte, known ATYP, exact length).  Two messages coalesced into
- * one segment are handled: they are parsed back to back.
+ * Classification lives in s0cks5_match.h, shared with the host-side tests.
+ * It is structural rather than a version-byte test: TLS handshake records
+ * start with the same 0x16, so only a payload that parses as a complete
+ * SOCKS5 control message is rewritten.
  *
  * Only the version byte changes, so the rewrite is length preserving and TCP
  * sequence/ack numbers never move.
@@ -29,6 +28,8 @@
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 
+#include "s0cks5_match.h"
+
 #ifndef SERVER_IP
 #error "SERVER_IP must be defined in host byte order, e.g. -DSERVER_IP=0x2d87a2cf"
 #endif
@@ -37,7 +38,6 @@
 #define SERVER_PORT 1080
 #endif
 
-#define MAX_METHODS 8
 #define CONTROL_MSGS 2
 
 struct flow_key {
@@ -66,120 +66,69 @@ static __always_inline int matches_server(__be32 addr, __be16 port)
 	return addr == bpf_htonl(SERVER_IP) && port == bpf_htons(SERVER_PORT);
 }
 
-/* Address field length for a fixed-size ATYP; 0 when it is the domain form. */
-static __always_inline int addr_len(__u8 atyp, __u32 *alen)
+/*
+ * Load up to S0_HDR_LEN payload bytes into b, which the caller has zeroed.
+ * The verifier rejects a variable-size read, so this picks a constant size
+ * from a short ladder instead.  Bytes past `avail` stay zero, and every
+ * classifier rejects a message that does not fit in `avail` anyway.
+ */
+static __always_inline int load_prefix(struct __sk_buff *skb, __u32 base,
+				       __u32 avail, __u8 *b)
 {
-	switch (atyp) {
-	case 0x01: /* IPv4 */
-		*alen = 4;
-		return 1;
-	case 0x04: /* IPv6 */
-		*alen = 16;
-		return 1;
-	}
-	return 0;
-}
-
-/* Load one payload byte; false when the byte is outside this segment. */
-static __always_inline int load_byte(struct __sk_buff *skb, __u32 base,
-				     __u32 avail, __u32 idx, __u8 *out)
-{
-	if (idx >= avail)
+	if (avail >= 8) {
+		if (bpf_skb_load_bytes(skb, base, b, 8) < 0)
+			return 0;
+	} else if (avail >= 6) {
+		if (bpf_skb_load_bytes(skb, base, b, 6) < 0)
+			return 0;
+	} else if (avail >= 4) {
+		if (bpf_skb_load_bytes(skb, base, b, 4) < 0)
+			return 0;
+	} else if (avail >= 2) {
+		if (bpf_skb_load_bytes(skb, base, b, 2) < 0)
+			return 0;
+	} else {
 		return 0;
-	return bpf_skb_load_bytes(skb, base + idx, out, 1) >= 0;
+	}
+	return 1;
 }
 
 /*
  * Rewrite the version byte of one control message at poff+off.
- * Returns the message length, or 0 when the payload at that offset is not a
- * control message.
+ * Returns the message length, or 0 when the payload there is not a control
+ * message.
  */
 static __always_inline __u32 rewrite_one(struct __sk_buff *skb, __u32 poff,
 					 __u32 avail, __u32 off, __u32 l4off,
 					 int c2s, int second)
 {
 	__u32 base = poff + off;
-	__u8 b0, b1, b2, b3, b4, from, to;
-	__u32 need, alen;
+	__u8 b[S0_HDR_LEN] = {};
+	struct s0_match m;
+	__u8 from, to;
 	__u16 old, new;
 
-	if (avail < 2)
+	if (!load_prefix(skb, base, avail, b))
 		return 0;
-	if (!load_byte(skb, base, avail, 0, &b0) ||
-	    !load_byte(skb, base, avail, 1, &b1))
-		return 0;
-	if (!load_byte(skb, base, avail, 2, &b2))
-		b2 = 0;
-	if (!load_byte(skb, base, avail, 3, &b3))
-		b3 = 0;
-	if (!load_byte(skb, base, avail, 4, &b4))
-		b4 = 0;
 
-	if (c2s) {
-		if (b0 != 0x05)
-			return 0;
-		if (!second) {
-			/* greeting: 05 NMETHODS methods[] */
-			if (b1 == 0 || b1 > MAX_METHODS)
-				return 0;
-			need = 2 + (__u32)b1;
-		} else {
-			/* request: 05 CMD RSV ATYP addr port */
-			if (avail < 4 || b1 != 0x01 || b2 != 0x00)
-				return 0;
-			if (b3 == 0x03) {
-				if (avail < 5 || b4 == 0)
-					return 0;
-				alen = 1 + (__u32)b4;
-			} else if (!addr_len(b3, &alen)) {
-				return 0;
-			}
-			need = 4 + alen + 2;
-		}
-		from = 0x05;
-		to = 0x16;
-	} else {
-		if (b0 != 0x16)
-			return 0;
-		if (!second) {
-			/* method selection: 16 00 */
-			if (b1 != 0x00)
-				return 0;
-			need = 2;
-		} else {
-			/* reply: 16 REP RSV ATYP addr port */
-			if (avail < 4 || b1 > 0x08 || b2 != 0x00)
-				return 0;
-			if (b3 == 0x03) {
-				if (avail < 5 || b4 == 0)
-					return 0;
-				alen = 1 + (__u32)b4;
-			} else if (!addr_len(b3, &alen)) {
-				return 0;
-			}
-			need = 4 + alen + 2;
-		}
-		from = 0x16;
-		to = 0x05;
-	}
-
-	/*
-	 * Trailing bytes are allowed (a client may pipeline application data
-	 * right behind CONNECT), but the control message itself must be whole.
-	 */
-	if (avail < need)
+	m = c2s ? s0_match_c2s(b, avail, second)
+		: s0_match_s2c(b, avail, second);
+	if (m.kind == S0_KIND_NONE)
 		return 0;
+
+	from = c2s ? 0x05 : 0x16;
+	to = c2s ? 0x16 : 0x05;
 
 	/* bpf_l4_csum_replace() wants the word as the CPU reads it. */
-	old = bpf_ntohs((__u16)((__u16)(from << 8) | b1));
-	new = bpf_ntohs((__u16)((__u16)(to << 8) | b1));
+	old = bpf_ntohs((__u16)((__u16)(from << 8) | b[1]));
+	new = bpf_ntohs((__u16)((__u16)(to << 8) | b[1]));
 
 	if (bpf_skb_store_bytes(skb, base, &to, 1, 0) < 0)
 		return 0;
 	bpf_l4_csum_replace(skb, l4off + __builtin_offsetof(struct tcphdr, check),
 			    old, new, 2);
 
-	return need;
+	return m.len;
 }
 
 SEC("tc")

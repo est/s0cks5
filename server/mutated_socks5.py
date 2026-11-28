@@ -15,8 +15,9 @@ Safety model:
   * Optional source allowlist.  Without --allow/--allow-file every source is
     accepted; use a firewall if the service is public.  With either option,
     non-listed peers are reset before any SOCKS parsing.
-  * Invalid, truncated or slow handshakes are reset with TCP RST and count
-    toward a temporary per-IP ban.
+  * Invalid or slow handshakes are reset with TCP RST and count toward a
+    short temporary per-IP ban.  A peer that closes early (browser preconnect,
+    cancelled request) is not a probe and does not count.
   * Per-IP concurrency and connection-rate limits.
   * The listener stays up during probes; killing it on a probe would let any
     scanner take the service down.
@@ -525,11 +526,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=1080, help="listen port (default: 1080)")
     parser.add_argument("--backlog", type=int, default=128)
     parser.add_argument("--max-conns", type=int, default=256)
-    parser.add_argument("--max-per-ip", type=int, default=8, help="concurrent connections per IP (0 = unlimited)")
+    parser.add_argument(
+        "--max-per-ip",
+        type=int,
+        default=32,
+        help="concurrent connections per IP (0 = unlimited); a NATed network "
+        "shares one source address, so keep this generous",
+    )
     parser.add_argument("--rate", type=int, default=60, help="new connections per IP per window (0 = unlimited)")
     parser.add_argument("--rate-window", type=float, default=60.0, help="rate window in seconds")
     parser.add_argument("--ban-after", type=int, default=3, help="bad handshakes before a temporary ban (0 = disable)")
-    parser.add_argument("--ban-time", type=float, default=300.0, help="ban duration in seconds")
+    parser.add_argument(
+        "--ban-time",
+        type=float,
+        default=10.0,
+        help="ban duration in seconds; short, so a false positive costs "
+        "seconds rather than minutes",
+    )
     parser.add_argument("--handshake-timeout", type=float, default=3.0, help="seconds to finish the SOCKS handshake")
     parser.add_argument(
         "--allow",

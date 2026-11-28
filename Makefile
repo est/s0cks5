@@ -14,6 +14,7 @@ bpf:
 
 check:
 	python3 -m py_compile server/mutated_socks5.py tests/mutated_client.py
+	python3 tests/test_matcher.py
 	@for f in scripts/*.sh scripts/*.init scripts/*.hotplug; do sh -n "$$f" || exit 1; done
 
 clean:
